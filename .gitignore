@@ -1,0 +1,27 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Build / lock artifacts
+*.egg-info/
+dist/
+build/
+
+# Local FAISS index data created by example/test runs
+db_storage/
+test_db/
+benchmark_results.png
