@@ -28,16 +28,26 @@ def build_hybrid_retriever(
 
     Args:
         vectorstore: the LangChain VectorStore backed by TextSearchDB.
-        weights: (semantic, lexical) — must sum to 1.0 for clean RRF.
+        weights: (semantic, lexical). Default 60/40 favors semantic;
+            tune per corpus — lexical-heavy domains (code, IDs, proper
+            nouns) want closer to 50/50 or 40/60. Must sum to 1.0 for
+            clean reciprocal-rank fusion.
         k: top-k from each retriever before fusion.
     """
     if not vectorstore.db.texts:
-        raise ValueError("Cannot build BM25 over an empty corpus.")
+        raise ValueError(
+            "Cannot build BM25 over an empty corpus. "
+            "Call vectorstore.add_texts([...]) first, then rebuild."
+        )
 
-    texts = list(vectorstore.db.texts.values())
+    # Sort by doc_id explicitly so the BM25 corpus order is deterministic
+    # even after delete_document creates holes in the texts dict, and
+    # survives a future migration off plain dict storage.
+    doc_ids = sorted(vectorstore.db.texts.keys())
+    texts = [vectorstore.db.texts[i] for i in doc_ids]
     metadatas = [
-        {**vectorstore.db.metadata.get(doc_id, {}), "_id": doc_id}
-        for doc_id in vectorstore.db.texts.keys()
+        {**vectorstore.db.metadata.get(i, {}), "_faiss_id": i}
+        for i in doc_ids
     ]
 
     bm25 = BM25Retriever.from_texts(texts, metadatas=metadatas)

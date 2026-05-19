@@ -98,7 +98,7 @@ def test_save_load_round_trip(vs, small_corpus, tmp_path):
 
 def test_delete_by_id(vs):
     docs_before = vs.similarity_search("python language", k=5)
-    target_id = next(d.metadata["_id"] for d in docs_before if "Python" in d.page_content)
+    target_id = next(d.metadata["_faiss_id"] for d in docs_before if "Python" in d.page_content)
     ok = vs.delete([str(target_id)])
     assert ok is True
     docs_after = vs.similarity_search("python language", k=5)
@@ -123,5 +123,76 @@ def test_from_texts_classmethod(small_corpus):
 
 def test_id_metadata_is_attached(vs):
     docs = vs.similarity_search("FAISS", k=1)
-    assert "_id" in docs[0].metadata
-    assert isinstance(docs[0].metadata["_id"], int)
+    assert "_faiss_id" in docs[0].metadata
+    assert isinstance(docs[0].metadata["_faiss_id"], int)
+
+
+# ---------------------------------------------------------------------------
+# Edge cases surfaced by the /review pass
+# ---------------------------------------------------------------------------
+
+
+def test_similarity_search_on_empty_store_returns_empty():
+    vs = TextSearchDBVectorStore(TextSearchDB())
+    assert vs.similarity_search("anything", k=4) == []
+    assert vs.similarity_search_with_score("anything", k=4) == []
+
+
+def test_similarity_search_exact_duplicate_score_one(small_corpus):
+    db = TextSearchDB()
+    vs = TextSearchDBVectorStore(db)
+    vs.add_texts([t for t, _ in small_corpus], metadatas=[m for _, m in small_corpus])
+    query = small_corpus[0][0]
+    pairs = vs.similarity_search_with_score(query, k=1)
+    assert len(pairs) == 1
+    _, score = pairs[0]
+    assert score == pytest.approx(1.0, abs=1e-3)
+
+
+def test_delete_nonexistent_id_returns_false(vs):
+    assert vs.delete(["99999"]) is False
+
+
+def test_delete_empty_list_returns_false(vs):
+    assert vs.delete([]) is False
+    assert vs.delete(None) is False
+
+
+def test_delete_non_numeric_id_returns_false_not_raises(vs):
+    # UUIDs and other non-numeric ids must not crash the adapter.
+    assert vs.delete(["not-a-number"]) is False
+    assert vs.delete(["550e8400-e29b-41d4-a716-446655440000"]) is False
+
+
+def test_delete_then_search_excludes_deleted(vs):
+    docs_before = vs.similarity_search("python language", k=5)
+    target_id = next(d.metadata["_faiss_id"] for d in docs_before if "Python" in d.page_content)
+    vs.delete([str(target_id)])
+    # Ask for the full corpus size; tombstoned doc must not surface.
+    leftover = vs.similarity_search("anything", k=10)
+    assert all(d.metadata["_faiss_id"] != target_id for d in leftover)
+    assert not any("Python is a high-level" in d.page_content for d in leftover)
+
+
+def test_filter_zero_matches_returns_empty(vs):
+    docs = vs.similarity_search("any", k=5, filter={"category": "no-such-category"})
+    assert docs == []
+
+
+def test_k_larger_than_corpus_returns_all(vs):
+    n = len(vs.db)
+    docs = vs.similarity_search("anything", k=n + 50)
+    assert len(docs) == n
+
+
+def test_caller_id_metadata_preserved():
+    """Caller-supplied `_id` must survive — adapter injects `_faiss_id` instead."""
+    db = TextSearchDB()
+    vs = TextSearchDBVectorStore(db)
+    vs.add_texts(
+        ["doc with caller id"],
+        metadatas=[{"_id": "caller-uuid", "category": "x"}],
+    )
+    docs = vs.similarity_search("doc with caller id", k=1)
+    assert docs[0].metadata["_id"] == "caller-uuid"
+    assert docs[0].metadata["_faiss_id"] == 0

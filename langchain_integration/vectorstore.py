@@ -75,25 +75,35 @@ class TextSearchDBVectorStore(VectorStore):
 
         out: List[tuple[Document, float]] = []
         for r in raw:
-            # search results retain int ids even after soft-delete in metadata
-            # dict — but since delete_document removes from self.db.texts, the
-            # 'text' field would be empty. Drop those silently.
+            # TextSearchDB.search now filters tombstoned ids, so empty-text
+            # results should never reach here — but keep the guard for
+            # forward-compat (custom searches, partial restores).
             if not r.get("text"):
                 continue
-            doc = Document(
-                page_content=r["text"],
-                metadata={**r["metadata"], "_id": r["id"]},
-            )
+            caller_metadata = r["metadata"] or {}
+            # Namespaced key so caller-supplied `_id` survives. Some users
+            # migrate from Chroma/Pinecone where `_id` is a common field.
+            doc_metadata = {**caller_metadata, "_faiss_id": r["id"]}
+            doc = Document(page_content=r["text"], metadata=doc_metadata)
             score = 1.0 / (1.0 + float(r["distance"]))
             out.append((doc, score))
         return out
 
-    def delete(self, ids: Optional[List[str]] = None, **kwargs: Any) -> Optional[bool]:
+    def delete(self, ids: Optional[List[str]] = None, **kwargs: Any) -> bool:
+        """Delete by id. Non-numeric ids (e.g. UUIDs from another store) are
+        treated as 'not found' rather than raising, matching LangChain's
+        contract that False indicates at least one id was not deleted.
+        """
         if not ids:
             return False
         all_ok = True
         for sid in ids:
-            ok = self.db.delete_document(int(sid))
+            try:
+                int_id = int(sid)
+            except (TypeError, ValueError):
+                all_ok = False
+                continue
+            ok = self.db.delete_document(int_id)
             all_ok = all_ok and ok
         return all_ok
 

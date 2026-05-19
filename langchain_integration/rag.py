@@ -40,7 +40,14 @@ RAG_PROMPT = ChatPromptTemplate.from_messages(
 
 
 def _load_one(path: str) -> List[Document]:
-    """Dispatch a single path to the right LangChain loader."""
+    """Dispatch a single path to the right LangChain loader.
+
+    SECURITY: ``path`` is trusted. Do NOT pass user-controlled input here.
+    URLs reach internal hosts (e.g., cloud-metadata endpoints, intranet
+    services); local paths read anywhere the process can. If/when this
+    library gets wrapped in a server, add scheme/host allowlists and a
+    filesystem-root prefix check before calling this function.
+    """
     if path.startswith(("http://", "https://")):
         return WebBaseLoader(path).load()
 
@@ -65,8 +72,17 @@ def build_kb_from_files(
 ) -> TextSearchDBVectorStore:
     """Load files/URLs, chunk them, and index into a fresh TextSearchDB.
 
+    SECURITY: ``paths`` is trusted. See ``_load_one`` for details — passing
+    untrusted input enables SSRF and arbitrary file read.
+
+    Note on chunk sizing: the default 1000/200 matches LangChain conventions
+    and works for embedding models with ~512+ token windows. The default
+    embedder (``all-MiniLM-L6-v2``) only sees 256 tokens, so 1000-char
+    chunks get silently truncated mid-text. For that model, prefer
+    ``chunk_size=400, chunk_overlap=80``.
+
     Args:
-        paths: file paths or URLs to ingest.
+        paths: file paths or URLs to ingest. MUST be trusted.
         db_path: if provided, save the resulting DB to this directory.
         chunk_size: target characters per chunk.
         chunk_overlap: overlap between adjacent chunks.
@@ -105,17 +121,27 @@ def build_rag_chain(
     model: str = DEFAULT_MODEL,
     k: int = 4,
     api_key: Optional[str] = None,
+    timeout: float = 60.0,
+    max_retries: int = 2,
 ) -> Runnable:
     """Compose a retrieval chain over the given vector store.
 
     The chain takes ``{"input": <question>}`` and returns a dict with
     ``answer`` (str) and ``context`` (list[Document]).
 
+    The caller is responsible for loading ``.env`` (e.g. via
+    ``python-dotenv``) before calling this function — library code does
+    not touch ``os.environ`` beyond reading the key.
+
     Args:
         vectorstore: the LangChain VectorStore to retrieve from.
         model: Cerebras model name.
         k: number of chunks to retrieve.
         api_key: override CEREBRAS_API_KEY env var.
+        timeout: per-request timeout in seconds. A hung connection no
+            longer blocks the chain forever.
+        max_retries: client-side retries for transient 429/5xx. Set 0 to
+            disable.
     """
     key = api_key or os.environ.get("CEREBRAS_API_KEY")
     if not key:
@@ -124,7 +150,12 @@ def build_rag_chain(
             "and export it before building the chain."
         )
 
-    llm = ChatCerebras(model=model, api_key=key)
+    llm = ChatCerebras(
+        model=model,
+        api_key=key,
+        timeout=timeout,
+        max_retries=max_retries,
+    )
     doc_chain = create_stuff_documents_chain(llm, RAG_PROMPT)
     retriever = vectorstore.as_retriever(search_kwargs={"k": k})
     return create_retrieval_chain(retriever, doc_chain)
