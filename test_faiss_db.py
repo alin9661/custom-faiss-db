@@ -272,8 +272,11 @@ class TestTextSearchDB:
         assert db._trained
 
     def test_ivf_vs_flat_search(self):
-        """Test that IVF and flat indexes work (approximate search may vary)."""
-        # Create test data
+        """IVF with insufficient training data auto-downgrades to flat
+        (rather than training centroids on synthetic random noise, which
+        used to produce non-deterministic search results)."""
+        import warnings
+
         docs = [
             "Python programming language",
             "Java programming language",
@@ -281,32 +284,31 @@ class TestTextSearchDB:
             "Data science techniques"
         ]
 
-        # Test with flat index
         flat_db = TextSearchDB(index_type='flat')
         for doc in docs:
             flat_db.add_document(doc)
 
-        # Test with IVF index
-        ivf_db = TextSearchDB(index_type='ivf')
-        for doc in docs:
-            ivf_db.add_document(doc)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ivf_db = TextSearchDB(index_type='ivf')
+            for doc in docs:
+                ivf_db.add_document(doc)
 
-        # Search with both
+        # Downgrade fired exactly once with an explanatory warning.
+        downgrade_warnings = [w for w in caught if "Downgraded to flat" in str(w.message)]
+        assert len(downgrade_warnings) >= 1
+        assert ivf_db.index_type == 'flat'
+
+        # Both DBs now return real, deterministic results for the same query.
         query = "programming"
         flat_results = flat_db.search(query, k=2)
         ivf_results = ivf_db.search(query, k=2)
-
-        # Both should return results
         assert len(flat_results) > 0
-        assert len(ivf_results) >= 0  # IVF might return fewer results for small datasets
-
-        # All results should contain programming-related content
+        assert len(ivf_results) > 0
         for result in flat_results + ivf_results:
             assert 'programming' in result['text'].lower() or 'language' in result['text'].lower()
 
-        # Test that IVF index is actually different type
         assert flat_db.index_type == 'flat'
-        assert ivf_db.index_type == 'ivf'
 
     def test_invalid_index_type(self):
         """Test error handling for invalid index type."""

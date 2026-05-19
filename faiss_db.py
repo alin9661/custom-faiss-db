@@ -3,7 +3,8 @@ import faiss
 from sentence_transformers import SentenceTransformer
 import json
 import os
-from typing import List, Dict, Any, Optional
+import warnings
+from typing import List, Dict, Any, Optional, Set
 
 class TextSearchDB:
     """
@@ -46,16 +47,36 @@ class TextSearchDB:
         self.texts: Dict[int, str] = {}
         self.next_id = 0
         self._trained = False
+        # Tombstones: deleted ids whose vectors still live in the FAISS index.
+        # search()/search_with_filter() over-fetch and filter these out.
+        self._deleted: Set[int] = set()
+
+    def _min_train_size(self) -> int:
+        """Minimum real-embedding count required to train IVF on real data.
+
+        FAISS recommends >= 39 * nlist; we floor at 256 so tiny corpora
+        don't slip through.
+        """
+        if self.index_type != 'ivf':
+            return 0
+        nlist = getattr(self.index, 'nlist', 100)
+        return max(39 * nlist, 256)
 
     def train_index(self, training_vectors: Optional[np.ndarray] = None):
         """
         Train the index (required for IVF indexes).
 
+        IVF refuses to train on synthetic random vectors — they have nothing
+        to do with the embedding manifold, and centroids learned from them
+        produce non-deterministic, low-recall results. If the corpus is too
+        small AND the caller hasn't supplied real training vectors, the
+        index auto-downgrades to flat (exact) and emits a warning.
+
         Args:
-            training_vectors: Training vectors (if None, uses current documents)
+            training_vectors: Training vectors. If None, uses current documents.
+                              Must be real embeddings, not synthetic.
         """
         if self.index_type == 'flat':
-            # Flat index doesn't need training
             self._trained = True
             return
 
@@ -63,20 +84,24 @@ class TextSearchDB:
             return
 
         if training_vectors is None:
-            # Use current documents for training
-            if len(self) < 256:  # Need minimum training data
-                # Generate synthetic training data
-                training_vectors = np.random.random((256, self.dimension)).astype(np.float32)
-            else:
-                # Use existing vectors
-                all_vectors = []
-                for doc_id in self.texts.keys():
-                    embedding = self.model.encode(self.texts[doc_id])
-                    all_vectors.append(embedding)
-                training_vectors = np.array(all_vectors).astype(np.float32)
+            if len(self) < self._min_train_size():
+                self._downgrade_to_flat(
+                    f"IVF needs >= {self._min_train_size()} real embeddings to train; "
+                    f"corpus has {len(self)}. Downgraded to flat (exact) index."
+                )
+                return
+            training_vectors = np.array(
+                [self.model.encode(self.texts[doc_id]) for doc_id in self.texts.keys()]
+            ).astype(np.float32)
 
-        # Train the index
         self.index.train(training_vectors)
+        self._trained = True
+
+    def _downgrade_to_flat(self, reason: str) -> None:
+        """Replace the (untrained) IVF index with a flat one. Visible via warnings.warn."""
+        warnings.warn(reason, RuntimeWarning, stacklevel=3)
+        self.index = faiss.IndexFlatL2(self.dimension)
+        self.index_type = 'flat'
         self._trained = True
 
     def add_document(self, text: str, metadata: Optional[Dict[str, Any]] = None) -> int:
@@ -149,6 +174,9 @@ class TextSearchDB:
         """
         Search for similar documents.
 
+        Tombstoned (soft-deleted) IDs are filtered out so callers get
+        the actual number of live results, up to k.
+
         Args:
             query: Search query
             k: Number of results to return
@@ -156,23 +184,33 @@ class TextSearchDB:
         Returns:
             List of results with id, text, metadata, and distance
         """
-        # Encode query
+        if k <= 0 or len(self.texts) == 0:
+            return []
+
         query_embedding = self.model.encode(query).astype(np.float32)
 
-        # Search
-        distances, indices = self.index.search(query_embedding.reshape(1, -1), k)
+        # Over-fetch by the tombstone count so live results aren't shadowed
+        # by deleted-but-still-indexed vectors.
+        fetch_k = min(k + len(self._deleted), self.index.ntotal)
+        if fetch_k <= 0:
+            return []
+        distances, indices = self.index.search(query_embedding.reshape(1, -1), fetch_k)
 
         results = []
         for i, idx in enumerate(indices[0]):
-            if idx != -1:  # Valid result
-                doc_id = int(idx)
-                results.append({
-                    'id': doc_id,
-                    'text': self.texts.get(doc_id, ''),
-                    'metadata': self.metadata.get(doc_id, {}),
-                    'distance': float(distances[0][i])
-                })
-
+            if idx == -1:
+                continue
+            doc_id = int(idx)
+            if doc_id in self._deleted or doc_id not in self.texts:
+                continue
+            results.append({
+                'id': doc_id,
+                'text': self.texts[doc_id],
+                'metadata': self.metadata.get(doc_id, {}),
+                'distance': float(distances[0][i])
+            })
+            if len(results) >= k:
+                break
         return results
 
     def search_with_filter(self, query: str, filter_criteria: Dict[str, Any], k: int = 5) -> List[Dict[str, Any]]:
@@ -205,10 +243,12 @@ class TextSearchDB:
             # Custom function
             db.search_with_filter("tech", {'rating': lambda x: x >= 4.0})
         """
-        # First perform the search
-        all_results = self.search(query, k * 2)  # Get more results to account for filtering
+        # NOTE: over-fetch is k*2 — for highly selective filters over a large
+        # corpus this can return <k matches even when more exist past the
+        # initial window. Future work: grow fetch_k exponentially until k
+        # matches are found or the corpus is exhausted.
+        all_results = self.search(query, k * 2)
 
-        # Apply filters
         filtered_results = []
         for result in all_results:
             if self._matches_filter(result['metadata'], filter_criteria):
@@ -265,15 +305,18 @@ class TextSearchDB:
         """
         Save the database to disk.
 
+        Non-JSON-serializable metadata values (numpy scalars, datetimes, etc.)
+        are coerced to strings via json's ``default=str`` so a single odd
+        metadata field can't poison a long ingest. Store JSON primitives if
+        you want exact round-trips.
+
         Args:
             path: Directory path to save to
         """
         os.makedirs(path, exist_ok=True)
 
-        # Save FAISS index
         faiss.write_index(self.index, os.path.join(path, 'index.faiss'))
 
-        # Save metadata
         with open(os.path.join(path, 'metadata.json'), 'w') as f:
             json.dump({
                 'metadata': self.metadata,
@@ -282,8 +325,9 @@ class TextSearchDB:
                 'dimension': self.dimension,
                 'model_name': self.model_name,
                 'index_type': self.index_type,
-                'trained': self._trained
-            }, f)
+                'trained': self._trained,
+                'deleted': sorted(self._deleted),
+            }, f, default=str)
 
     @classmethod
     def load(cls, path: str, model_name: Optional[str] = None) -> 'TextSearchDB':
@@ -320,6 +364,7 @@ class TextSearchDB:
         db.metadata = {int(k): v for k, v in data['metadata'].items()}
         db.texts = {int(k): v for k, v in data['texts'].items()}
         db.next_id = data['next_id']
+        db._deleted = set(int(x) for x in data.get('deleted', []))
 
         return db
 
@@ -343,20 +388,23 @@ class TextSearchDB:
 
     def delete_document(self, doc_id: int) -> bool:
         """
-        Delete a document (note: FAISS doesn't support deletion easily,
-        this is a placeholder for future implementation).
+        Tombstone a document. The vector stays in the FAISS index, but
+        the id is added to ``self._deleted`` so search() filters it out
+        and the text/metadata are removed.
+
+        For physical compaction, rebuild the index from the remaining
+        texts.
 
         Args:
             doc_id: Document ID
 
         Returns:
-            True if deleted, False if not found
+            True if tombstoned, False if not found
         """
         if doc_id in self.texts:
-            # For now, just remove from dicts
-            # In a full implementation, you'd need to rebuild the index
             del self.texts[doc_id]
             del self.metadata[doc_id]
+            self._deleted.add(doc_id)
             return True
         return False
 
