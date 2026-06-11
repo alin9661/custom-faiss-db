@@ -1,7 +1,7 @@
 [project]
 name = "custom-faiss"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.3.0"
+description = "FAISS-backed semantic text search with sentence-transformer embeddings and LangChain integration"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

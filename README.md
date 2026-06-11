@@ -1,49 +1,42 @@
 # Custom FAISS Text Search Database
 
-A comprehensive Python library for high-performance text search using FAISS (Facebook AI Similarity Search) and sentence embeddings. This production-ready database provides both exact and approximate similarity search across large collections of text documents with advanced filtering capabilities.
+A Python library for semantic text search built on FAISS (Facebook AI Similarity Search) and sentence embeddings. It provides exact (flat) and approximate (IVF) similarity search over collections of text documents, with metadata filtering, persistence, and a LangChain integration layer for hybrid retrieval and RAG.
 
 ## ✨ Key Features
 
-- 🚀 **Dual Search Modes**: Exact search (100% accuracy) and approximate search (2-3x faster)
-- 🧠 **Sentence Embeddings**: Powered by SentenceTransformers for semantic understanding
-- 🎯 **Advanced Filtering**: Metadata-based filtering with multiple criteria support
-- 📊 **Rich Metadata**: Store and query custom metadata with each document
-- 💾 **Persistence**: Full save/load functionality with automatic index reconstruction
-- ⚡ **Batch Processing**: Efficient bulk operations for large datasets
-- 🧪 **Comprehensive Testing**: 21 unit tests ensuring reliability
-- 📈 **Performance Monitoring**: Built-in benchmarking and performance analysis
-- 🎨 **Easy Integration**: Simple API with sensible defaults
-
-## Features
-
-- 🚀 **Fast Similarity Search**: Powered by FAISS for sub-millisecond search on large datasets
-- 🧠 **Sentence Embeddings**: Uses SentenceTransformers for high-quality text representations
-- 📊 **Metadata Support**: Store and retrieve custom metadata with each document
-- 💾 **Persistence**: Save and load databases to/from disk
-- ⚡ **Batch Processing**: Efficient bulk document addition
-- 🧪 **Well Tested**: Comprehensive unit test suite
-- 📚 **Easy to Use**: Simple API with sensible defaults
+- 🚀 **Two Index Types**: Exact search (`flat`, 100% recall) and approximate search (`ivf`) — see [Index Types](#index-types) for the IVF training floor
+- 🧠 **Sentence Embeddings**: Powered by SentenceTransformers (`all-MiniLM-L6-v2` by default, 384-dim)
+- 🎯 **Metadata Filtering**: MongoDB-style DSL — exact match, `$in`, `$gte`/`$lte` ranges, and custom callables
+- 💾 **Persistence**: Save/load to disk, including soft-delete tombstones
+- ⚡ **Batch Processing**: Efficient bulk document insertion
+- 🗑️ **Soft Deletes**: Tombstone-based deletion that survives save/load (see [delete_document](#delete_documentdoc_id))
+- 🔗 **LangChain Integration**: `VectorStore` adapter, hybrid semantic+BM25 retrieval with cross-encoder rerank, and a Cerebras-backed RAG chain (see [LangChain Integration](#langchain-integration))
+- 🧪 **Tested**: 52 tests across the core DB and LangChain suites, run in CI on every push
 
 ## Installation
 
 ### Prerequisites
-- Python 3.8+
-- UV package manager (recommended)
+- Python 3.13+ (pinned via `requires-python = ">=3.13"` in `pyproject.toml`)
+- [uv](https://docs.astral.sh/uv/) package manager (recommended)
 
-### Install with UV
+### Install with uv
 ```bash
 # Clone the repository
 git clone <repository-url>
 cd custom-faiss
 
-# Install dependencies
+# Install all dependencies (core + LangChain integration)
 uv sync
 ```
 
 ### Manual Installation
 ```bash
-# Install dependencies
+# Core text-search engine
 pip install faiss-cpu numpy pandas sentence-transformers matplotlib
+
+# Additional dependencies for the LangChain integration layer
+pip install langchain langchain-core langchain-community \
+            langchain-text-splitters langchain-cerebras rank-bm25
 ```
 
 ## Quick Start
@@ -103,12 +96,15 @@ accurate_db = TextSearchDB(index_type='flat')
 
 #### Initialization
 ```python
-TextSearchDB(model_name='all-MiniLM-L6-v2', dimension=None)
+TextSearchDB(model_name='all-MiniLM-L6-v2', dimension=None, index_type='flat')
 ```
 
 **Parameters:**
-- `model_name` (str): Sentence transformer model name (default: 'all-MiniLM-L6-v2')
-- `dimension` (int, optional): Embedding dimension (auto-detected if None)
+- `model_name` (str): Sentence transformer model name (default: `'all-MiniLM-L6-v2'`)
+- `dimension` (int, optional): Embedding dimension (auto-detected from the model if `None`)
+- `index_type` (str): `'flat'` (exact, default) or `'ivf'` (approximate). Note: an `'ivf'` index
+  automatically downgrades to `'flat'` (with a `RuntimeWarning`) until the corpus reaches the
+  training floor — see [Index Types](#index-types).
 
 #### Methods
 
@@ -226,9 +222,14 @@ Delete a document by ID.
 **Parameters:**
 - `doc_id` (int): Document ID
 
-**Returns:** True if deleted, False if not found
+**Returns:** `True` if tombstoned, `False` if the id was not found
 
-**Note:** FAISS doesn't support true deletion; this removes from metadata only.
+**Note:** FAISS indexes are append-only, so deletion is implemented as a **tombstone**. The
+text and metadata are removed and the id is added to an internal `_deleted` set; the underlying
+vector stays in the index but is filtered out of results. `search()` over-fetches by the number
+of tombstones so callers still receive `k` live results. Tombstones are persisted by `save()`
+and restored by `load()`, so deletes survive a round-trip to disk. (Space is only reclaimed by
+rebuilding the index from the surviving documents.)
 
 ##### save(path)
 Save the database to disk.
@@ -321,6 +322,73 @@ for batch in batches:
 db.save('./final_database')
 ```
 
+## LangChain Integration
+
+The `langchain_integration` package wraps `TextSearchDB` so it plugs into LangChain chains,
+retrievers, and agents. The core DB (`faiss_db.py`) is unchanged — these are thin adapters.
+Runnable end-to-end demos live in `examples/langchain_hybrid.py` and `examples/langchain_rag.py`.
+
+### VectorStore adapter
+
+Wrap a `TextSearchDB` as a LangChain [`VectorStore`](https://python.langchain.com/docs/concepts/vectorstores/):
+
+```python
+from faiss_db import TextSearchDB
+from langchain_integration import TextSearchDBVectorStore
+
+db = TextSearchDB()
+vs = TextSearchDBVectorStore(db)            # or: TextSearchDBVectorStore.from_db(db)
+vs.add_texts(["Python is a programming language.", "FAISS does similarity search."])
+
+docs = vs.similarity_search("vector search", k=2)
+scored = vs.similarity_search_with_score("vector search", k=2)  # score = 1 / (1 + L2 distance), in (0, 1]
+```
+
+`TextSearchDBVectorStore.from_texts(texts, ...)` builds a fresh store in one call, and a
+`TextSearchDBEmbeddings` shim is exported for retrievers that re-embed queries (MMR, MultiQuery).
+
+### Hybrid retrieval (semantic + BM25, with optional rerank)
+
+Combine dense semantic search with lexical BM25, then optionally re-rank with a cross-encoder
+for precision — this is what recovers a rare keyword (e.g. a proper noun) that the bi-encoder
+alone would miss:
+
+```python
+from langchain_integration.hybrid import build_hybrid_retriever, build_reranked_retriever
+
+hybrid = build_hybrid_retriever(vs, weights=(0.6, 0.4), k=4)   # 0.6 semantic + 0.4 BM25
+docs = hybrid.invoke("What is Quibblesort?")
+
+reranked = build_reranked_retriever(hybrid, top_n=4)           # cross-encoder/ms-marco-MiniLM-L-6-v2
+docs = reranked.invoke("What is Quibblesort?")
+```
+
+> **Caveat:** the BM25 half is built from a one-shot snapshot of the store's documents at
+> `build_hybrid_retriever` time. Documents added afterward won't appear in BM25 until you rebuild
+> the retriever (tombstoned documents are correctly excluded from the snapshot).
+
+### RAG over documents (Cerebras)
+
+Build a knowledge base from files/URLs and answer questions with a Cerebras-backed LLM:
+
+```python
+from langchain_integration import TextSearchDBVectorStore
+from langchain_integration.rag import build_kb_from_files, build_rag_chain
+
+# Requires CEREBRAS_API_KEY in the environment (https://cloud.cerebras.ai)
+vs = build_kb_from_files(["docs/intro.md", "https://example.com/page"])  # chunks + indexes
+chain = build_rag_chain(vs, k=4)                                          # ChatCerebras + retrieval chain
+
+result = chain.invoke({"input": "What does FAISS do?"})
+print(result["answer"])      # grounded answer
+print(result["context"])     # retrieved source Documents
+```
+
+> 🔒 **Security:** `build_kb_from_files` (and the underlying `_load_one`) treat `paths` as
+> **trusted input**. Passing user-controlled paths/URLs enables SSRF (e.g. reaching cloud
+> metadata endpoints via `WebBaseLoader`) and arbitrary local file reads. If you expose this
+> behind a service, validate and sandbox inputs at that boundary.
+
 ## Index Types
 
 The database supports two FAISS index types for different performance requirements:
@@ -333,15 +401,23 @@ The database supports two FAISS index types for different performance requiremen
 
 ### IVF Index (Approximate Search)
 - **Type**: `'ivf'`
-- **Accuracy**: 90-95% (approximate nearest neighbors)
-- **Speed**: 2-3x faster than flat index
-- **Use Case**: Large datasets, real-time search requirements
+- **Accuracy**: approximate nearest neighbors (recall < 100%, tunable via `nprobe`)
+- **Speed**: faster than flat at scale, because it searches only a subset of cells
+- **Use Case**: large datasets where exact search is too slow
+
+> ⚠️ **IVF training floor.** An IVF index must train its cell centroids on real embeddings
+> before it is meaningful. This library refuses to train on synthetic noise: until the corpus
+> holds at least **`max(39 * nlist, 256)` embeddings — 3,900 with the default `nlist=100`** — an
+> `'ivf'` index **automatically downgrades to a flat index** and emits a `RuntimeWarning`. In
+> other words, for corpora under ~3.9k documents you get exact (flat) behavior regardless of the
+> `index_type` you request. IVF only diverges from flat once you cross that floor.
 
 ```python
 # Exact search (default)
 db = TextSearchDB(index_type='flat')
 
-# Approximate search (faster)
+# Approximate search — behaves as flat until the corpus passes the ~3,900-embedding
+# training floor, then trains IVF centroids and switches to approximate search.
 db = TextSearchDB(index_type='ivf')
 ```
 
@@ -354,29 +430,27 @@ db = TextSearchDB(index_type='ivf')
 | all-mpnet-base-v2 | 768 | High quality | Slow | Best |
 | paraphrase-MiniLM-L6-v2 | 384 | Paraphrase detection | Fast | Good |
 
-## Performance Benchmarks
+## Performance
 
-Recent benchmarking shows excellent performance characteristics:
+Actual numbers depend heavily on your hardware, embedding model, corpus size, and `nlist`/
+`nprobe` settings, so this README does not ship fixed benchmark figures — measure on your own
+data. The general FAISS trade-off holds: a **flat** index gives exact results at a cost that
+grows linearly with corpus size, while an **IVF** index trades a small amount of recall for
+sub-linear search once it is trained on enough real embeddings.
 
-### Search Performance (Average across 100-2000 documents)
-| Index Type | Search Speed | Accuracy | Speedup |
-|------------|-------------|----------|---------|
-| Flat (Exact) | ~15-25ms | 100% | 1.0x |
-| IVF (Approximate) | ~5-10ms | 90-95% | 2-3x |
+### Benchmarking your setup
 
-### Key Findings
-- **IVF Index**: Provides 2-3x faster search with minimal accuracy loss
-- **Scalability**: Performance scales well from hundreds to thousands of documents
-- **Memory Efficient**: IVF uses significantly less memory for large datasets
-- **Training**: Automatic index training with sensible defaults
+> **Heads up:** `benchmark.py` ships with dataset sizes (100–2,000 documents) that are *below*
+> the ~3,900-embedding IVF [training floor](#index-types). At those sizes the `'ivf'` path
+> downgrades to flat, so the script effectively compares flat against flat. To see a real
+> flat-vs-IVF difference, raise the corpus sizes well above 3,900 before drawing conclusions.
 
-### Benchmarking Your Setup
 ```bash
-# Run comprehensive benchmarks
+# Run the benchmark script (see the note above about corpus sizes)
 uv run python benchmark.py
 
-# Run specific tests
-uv run pytest test_faiss_db.py -v
+# Run the full test suite
+uv run pytest test_faiss_db.py tests/ -v
 ```
 
 ## Performance Tips
@@ -389,13 +463,16 @@ uv run pytest test_faiss_db.py -v
 
 ## Testing
 
-Run the test suite:
+The suite has **52 tests** — 21 for the core DB plus 31 for the LangChain layer
+(20 adapter, 8 RAG loader, 3 hybrid). This is the same command CI runs on every push:
+
 ```bash
-uv run pytest test_faiss_db.py -v
+uv run pytest test_faiss_db.py tests/ -v
 ```
 
-Run with coverage:
+Run just the core DB tests, or with coverage:
 ```bash
+uv run pytest test_faiss_db.py -v
 uv run pytest test_faiss_db.py --cov=faiss_db --cov-report=html
 ```
 
@@ -410,12 +487,20 @@ See `example.py` for a complete working example including:
 
 ## Requirements
 
-- Python 3.8+
-- FAISS
+**Core:**
+- Python 3.13+
+- faiss-cpu
 - NumPy
 - Pandas
-- SentenceTransformers
-- Matplotlib (for visualization)
+- sentence-transformers
+- Matplotlib (for the benchmark plots)
+
+**LangChain integration layer:**
+- langchain, langchain-core, langchain-community, langchain-text-splitters
+- langchain-cerebras (RAG)
+- rank-bm25 (hybrid retrieval)
+
+See `pyproject.toml` for exact pinned versions; `uv sync` installs everything.
 
 ## License
 
@@ -480,14 +565,22 @@ For issues and questions:
 
 ## Changelog
 
-### v0.2.0 (Latest)
-- ✅ **IVF Index Support**: Approximate search with 2-3x performance improvement
-- ✅ **Advanced Metadata Filtering**: Support for exact match, in-list, range queries, and custom functions
-- ✅ **Performance Benchmarking**: Comprehensive benchmarking script with visualization
-- ✅ **Enhanced Testing**: 21 unit tests covering all new functionality
-- ✅ **Index Type Selection**: Choose between exact (flat) and approximate (IVF) search
-- ✅ **Automatic Training**: Smart index training with fallback mechanisms
-- ✅ **Updated Documentation**: Complete API reference with performance benchmarks
+### v0.3.0 (Latest)
+- ✅ **LangChain Integration**: `VectorStore`/`Embeddings` adapters, hybrid semantic+BM25
+  retrieval with cross-encoder rerank, and a Cerebras-backed RAG chain with a document loader pipeline
+- ✅ **Tombstone Deletes**: soft deletion that keeps live result counts correct and survives save/load
+- ✅ **Safer IVF Training**: refuses to train centroids on synthetic noise; auto-downgrades to
+  flat (with a `RuntimeWarning`) below `max(39 * nlist, 256)` real embeddings
+- ✅ **Robust Persistence**: `save()` tolerates non-JSON metadata values via `default=str`
+- ✅ **Continuous Integration**: GitHub Actions runs the full 52-test suite on every push and PR
+- ✅ **Documentation**: README brought in line with the shipped code (Python 3.13, accurate
+  deletion/IVF semantics, LangChain layer documented)
+
+### v0.2.0
+- IVF index type selection (exact `flat` vs approximate `ivf`)
+- Advanced metadata filtering: exact match, `$in`, `$gte`/`$lte` ranges, and custom callables
+- Performance benchmarking script with visualization
+- Test suite expanded to 21 core unit tests
 
 ### v0.1.0
 - Initial release
@@ -495,5 +588,4 @@ For issues and questions:
 - Metadata support and storage
 - Persistence layer with save/load
 - Batch processing for efficiency
-- Comprehensive test suite (11 tests)
 - Example scripts and documentation
